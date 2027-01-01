@@ -1,0 +1,6 @@
+{
+  "name": "QuizLab Défi Automation",
+  "description": "Node.js web dashboard and scheduler for QuizLab Défi Facebook Reels comment automation, Excel import/export, delta probing, and Gemini-powered French replies.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

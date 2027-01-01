@@ -1,0 +1,1962 @@
+// =========================================================================
+// QUIZLAB DÉFI - PRODUCTION BATCH AUTOMATION + AUTO-LINK + GEMINI (v5.6 DELTA)
+// - Deleted fetchScheduledPagePosts (uses only /published_posts)
+// - Auto-links pre-loaded AUTO_SYNC_REEL_ID_* rows once Reels go live
+// - Phase 1A: Ultra-lightweight Delta Probe checks ALL Reels (up to 600/cycle) in ~6-12s
+//             and auto-rotates older archive cleanly once catalog exceeds 600 Reels
+// - Phase 1B: Full dual-filter comment scrape runs ONLY on Reels with new comments
+// - Phase 2: Fast chunked batching (10 comments/chunk: 1 Gemini call + 1 FB batch + 1 Sheet flush)
+// - Timeout guard safely set to 305,000 ms (5m05s; 55s cushion before Google's 6-min hard cap)
+// =========================================================================
+const PAGE_ID = "1402910556233593";
+const PAGE_ACCESS_TOKEN = "EAAQLVzFg1egBTKtWvADbCahWnaSVcGY8khFs2k6s9Snw48r7GxOd6z5iVrOZApFuvxp8NqDsLVEyNlHEpS6Wwic3sdPWqYAqvPnhqhCVqIpdhRnZA0r0tZArYore97nYUstUD5z6PtSRuUO6Xp5C3lmvH0QuL2ceX66vX632jTImhquOm0ZAb8OhSZAPZCgJUs3BTDyexaZB1E6s5S98WaGs2nl";
+const GRAPH_API_VERSION = "v27.0";
+
+const GEMINI_API_KEY = "AQ.Ab8RN6JVybGKvmP_yo-E3OwLDs_SXjZbyzdqGzmmO1Dtt0bbqw";
+const GEMINI_MODELS = [
+  "gemini-3.1-flash-lite",  
+  "gemini-3.5-flash-lite",  
+  "gemma-4-26b-a4b-it",     
+  "gemini-3-flash-preview", 
+  "gemini-3.6-flash",       
+  "gemini-3.8-flash"        
+];
+
+const SHEET_MAIN = "Feuille 1";
+const SHEET_LOG = "Processed_Comments";
+
+let geminiQuotaExhausted = false;
+let activeGeminiModelIndex = 0;
+let fbTrafficThrottled = false;
+
+const EXECUTION_TIME_GUARD_MS = 305000;   // 5m05s safe ceiling (Google Apps Script hard limit = 360,000 ms / 6 min)
+const REPLY_CHUNK_SIZE = 10;              // 10 comments/chunk = 1 Gemini call + 1 FB Batch POST (20 sub-reqs) + 1 Sheet flush
+const DELTA_PROBE_BATCH_SIZE = 50;        // 50 Reels per lightweight Delta Probe call
+const MAX_DELTA_PROBE_PER_CYCLE = 600;    // Probes 100% of all Reels every cycle up to 600; auto-rotates archive above 600
+const DELTA_ALWAYS_PROBE_NEWEST = 300;    // Above 600 Reels: always probe newest 300 every cycle + rotate 300 older
+const DELTA_SHARD_MAX_CHARS = 6500;       // Safe under Google ScriptProperties 9 KB/key limit (500 KB total = 5,000+ Reels)
+
+function isAutoSyncPlaceholder(mediaId) {
+  const s = String(mediaId || "").trim().toUpperCase();
+  return !s || s.startsWith("AUTO_SYNC") || !/^\d+_\d+$/.test(s);
+}
+
+function processQuizComments() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) {
+    Logger.log("Another execution is already running. Skipping this cycle.");
+    return;
+  }
+
+  const startTime = Date.now();
+  geminiQuotaExhausted = false;
+  activeGeminiModelIndex = 0;
+  fbTrafficThrottled = false;
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const mainSheet = ss.getSheetByName(SHEET_MAIN);
+    if (!mainSheet) throw new Error(`Sheet "${SHEET_MAIN}" not found!`);
+
+    let logSheet = ss.getSheetByName(SHEET_LOG);
+    if (!logSheet) {
+      logSheet = ss.insertSheet(SHEET_LOG);
+      logSheet.appendRow(["Comment ID", "Media ID", "User Name", "User Comment", "Verdict", "Timestamp"]);
+    }
+
+    // Run full duplicate cleanup at most once per hour (avoids reading 8,000+ rows on every cycle)
+    const props = PropertiesService.getScriptProperties();
+    const lastCleanMs = Number(props.getProperty("LAST_CLEAN_DUPES_MS") || "0");
+    if (Date.now() - lastCleanMs >= 3600000) {
+      cleanDuplicateRows(mainSheet, logSheet);
+      props.setProperty("LAST_CLEAN_DUPES_MS", String(Date.now()));
+    }
+
+    // Sync published Reels & link any pre-filled AUTO_SYNC_REEL_ID_* rows that went live
+    syncRecentReelsFromFacebook(mainSheet, 30);
+
+    const logValues = logSheet.getDataRange().getValues();
+    const processedIds = new Set();
+    const logEntries = [];
+    for (let i = 1; i < logValues.length; i++) {
+      const cid = String(logValues[i][0] || "").trim();
+      if (cid) processedIds.add(cid); // Includes PENDING so Phase 1 never duplicates queued comments
+      logEntries.push({ rowNum: i + 1, row: logValues[i] });
+    }
+
+    const rows = mainSheet.getDataRange().getValues().slice(1);
+    const reelsMap = {};
+
+    for (const row of rows) {
+      const mediaId = String(row[0] || "").trim();
+      const reelTitle = String(row[1] || "").trim();
+      const correctOption = String(row[2] || "").trim().toUpperCase();
+      const correctReply = String(row[3] || "").trim();
+      const wrongReply = String(row[4] || "").trim();
+      const correctKws = parseKeywords(row[5]);
+      const wrongKws = parseKeywords(row[6]);
+      const activeStatus = String(row[7] || "YES").trim().toUpperCase();
+
+      // Skip unpublished AUTO_SYNC_REEL_ID_* placeholders until linked to a live Facebook ID
+      if (isAutoSyncPlaceholder(mediaId) || !correctOption || activeStatus === "NO") continue;
+
+      if (!reelsMap[mediaId]) {
+        reelsMap[mediaId] = {
+          mediaId: mediaId,
+          title: reelTitle,
+          correctLetter: correctOption,
+          correctReplies: [],
+          wrongReplies: [],
+          correctKeywords: new Set(),
+          wrongKeywords: new Set()
+        };
+      }
+
+      if (correctReply) reelsMap[mediaId].correctReplies.push(correctReply);
+      if (wrongReply) reelsMap[mediaId].wrongReplies.push(wrongReply);
+      correctKws.forEach(k => reelsMap[mediaId].correctKeywords.add(k));
+      wrongKws.forEach(k => reelsMap[mediaId].wrongKeywords.add(k));
+    }
+
+    // Sort all live Reels from newest to oldest by numeric Facebook Post ID
+    const reelIdsToScan = Object.keys(reelsMap).sort((a, b) => {
+      const numA = BigInt((a.split("_")[1] || "0").replace(/\D/g, "") || "0");
+      const numB = BigInt((b.split("_")[1] || "0").replace(/\D/g, "") || "0");
+      return numB > numA ? 1 : (numB < numA ? -1 : 0);
+    });
+
+    // =========================================================================
+    // PHASE 1A: ULTRA-LIGHTWEIGHT DELTA PROBE ACROSS ALL REELS (UP TO 600/CYCLE)
+    // Checks summary.total_count + latest comment ID (limit=1) in batches of 50
+    // =========================================================================
+    let reelsToProbe = [];
+    if (reelIdsToScan.length <= MAX_DELTA_PROBE_PER_CYCLE) {
+      reelsToProbe = reelIdsToScan;
+    } else {
+      const alwaysProbe = reelIdsToScan.slice(0, DELTA_ALWAYS_PROBE_NEWEST);
+      const archivePool = reelIdsToScan.slice(DELTA_ALWAYS_PROBE_NEWEST);
+      const rotateCount = Math.max(50, MAX_DELTA_PROBE_PER_CYCLE - DELTA_ALWAYS_PROBE_NEWEST);
+      let cursor = Number(props.getProperty("OLDER_REELS_SCAN_CURSOR") || "0");
+      if (isNaN(cursor) || cursor < 0 || cursor >= archivePool.length) cursor = 0;
+      const archiveSlice = archivePool.slice(cursor, cursor + rotateCount);
+      const nextCursor = (cursor + rotateCount >= archivePool.length) ? 0 : (cursor + rotateCount);
+      props.setProperty("OLDER_REELS_SCAN_CURSOR", String(nextCursor));
+      reelsToProbe = alwaysProbe.concat(archiveSlice);
+    }
+
+    const deltaState = loadReelDeltaState_(props);
+    let deltaStateDirty = false;
+    const changedReelIds = [];
+    const pendingFingerprints = {};
+    let totalProbedOk = 0;
+
+    for (let i = 0; i < reelsToProbe.length; i += DELTA_PROBE_BATCH_SIZE) {
+      if (fbTrafficThrottled || Date.now() - startTime > 90000) {
+        Logger.log("Delta probe stopped early by traffic/time guard. Proceeding with detected changes.");
+        break;
+      }
+
+      const probeChunk = reelsToProbe.slice(i, i + DELTA_PROBE_BATCH_SIZE);
+      const probeResults = probeReelsDeltaBatch_(probeChunk);
+
+      for (const mediaId of probeChunk) {
+        const info = probeResults[mediaId];
+        if (!info) continue;
+        totalProbedOk++;
+
+        const stateKey = getMediaSuffix_(mediaId);
+        const latestCid = info.latestCommentId || "";
+        const latestSuffix = latestCid ? getMediaSuffix_(latestCid) : "";
+        const newFp = `${info.totalCount}:${latestSuffix}`;
+        const prevFp = deltaState[stateKey];
+
+        let needsFullFetch = false;
+        if (prevFp === undefined) {
+          // First time fingerprinting this Reel: only full-fetch if its latest comment is NOT already logged
+          if (latestCid && !processedIds.has(latestCid)) {
+            needsFullFetch = true;
+          } else {
+            deltaState[stateKey] = newFp;
+            deltaStateDirty = true;
+          }
+        } else if (prevFp !== newFp) {
+          const prevParts = String(prevFp).split(":");
+          const prevCount = Number(prevParts[0] || "0");
+          const prevLatestSuffix = prevParts[1] || "";
+
+          const countIncreased = info.totalCount > prevCount;
+          const latestUnseen = Boolean(latestCid && latestSuffix !== prevLatestSuffix && !processedIds.has(latestCid));
+
+          if (countIncreased || latestUnseen) {
+            needsFullFetch = true;
+          } else {
+            // Count decreased (comment deleted) or latest is already in Processed_Comments
+            deltaState[stateKey] = newFp;
+            deltaStateDirty = true;
+          }
+        }
+
+        if (needsFullFetch) {
+          changedReelIds.push(mediaId);
+          pendingFingerprints[mediaId] = newFp;
+        }
+      }
+
+      if (i + DELTA_PROBE_BATCH_SIZE < reelsToProbe.length && !fbTrafficThrottled) {
+        Utilities.sleep(200);
+      }
+    }
+
+    Logger.log(`Phase 1A (Delta Probe) complete in ${((Date.now() - startTime) / 1000).toFixed(1)}s. Probed ${totalProbedOk}/${reelsToProbe.length} Reels (total live: ${reelIdsToScan.length}) -> ${changedReelIds.length} Reel(s) have new activity.`);
+
+    // =========================================================================
+    // PHASE 1B: FULL DUAL-FILTER COMMENT SCRAPE ONLY FOR CHANGED REELS
+    // =========================================================================
+    const FULL_FETCH_BATCH_SIZE = 50;
+    let totalScrapedNew = 0;
+    const allScrapedRows = [];
+
+    for (let i = 0; i < changedReelIds.length; i += FULL_FETCH_BATCH_SIZE) {
+      if (fbTrafficThrottled) {
+        Logger.log("UrlFetch traffic limit reached. Stopping Phase 1B early to save & answer queued comments.");
+        break;
+      }
+      if (Date.now() - startTime > 140000) {
+        Logger.log("Scrape time guard reached. Proceeding to answer stored queue.");
+        break;
+      }
+
+      const batchLogs = [];
+      const batchIds = changedReelIds.slice(i, i + FULL_FETCH_BATCH_SIZE);
+      const batchNewCommentsMap = fetchNewTopLevelCommentsBatch(batchIds, processedIds, batchLogs, true);
+
+      for (const mediaId of batchIds) {
+        const newComments = batchNewCommentsMap[mediaId] || [];
+        for (const comment of newComments) {
+          const commentId = String(comment.id || "").trim();
+          if (!commentId || processedIds.has(commentId)) continue;
+
+          const userMessage = String(comment.message || "").trim();
+          const userName = (comment.from && comment.from.name) ? comment.from.name : "Follower";
+
+          processedIds.add(commentId);
+          batchLogs.push([commentId, mediaId, userName, userMessage, "PENDING", new Date().toISOString()]);
+          totalScrapedNew++;
+        }
+
+        // Commit updated fingerprint only when this batch succeeded without throttling
+        if (!fbTrafficThrottled && pendingFingerprints[mediaId] !== undefined) {
+          deltaState[getMediaSuffix_(mediaId)] = pendingFingerprints[mediaId];
+          deltaStateDirty = true;
+        }
+      }
+
+      if (batchLogs.length > 0) {
+        allScrapedRows.push(...batchLogs);
+      }
+    }
+
+    if (deltaStateDirty) {
+      saveReelDeltaState_(props, deltaState);
+    }
+
+    // Write all newly scraped comments once & track exact Sheet row numbers in memory (avoids re-reading 5,000+ rows)
+    if (allScrapedRows.length > 0) {
+      const appendStartRow = logSheet.getLastRow() + 1;
+      logSheet.getRange(appendStartRow, 1, allScrapedRows.length, 6).setValues(allScrapedRows);
+      SpreadsheetApp.flush();
+      for (let k = 0; k < allScrapedRows.length; k++) {
+        logEntries.push({ rowNum: appendStartRow + k, row: allScrapedRows[k] });
+      }
+    }
+    Logger.log(`Phase 1B (Scrape) complete in ${((Date.now() - startTime) / 1000).toFixed(1)}s. Newly queued as PENDING: ${totalScrapedNew}.`);
+
+    // =========================================================================
+    // PHASE 2: FAST CHUNKED ANSWER & LIKE (10 COMMENTS/CHUNK)
+    // - 1 batched Gemini call per 10 comments
+    // - 1 Meta Graph Batch POST (10 replies + 10 likes = 20 sub-reqs)
+    // - 1 batched Google Sheet flush per chunk
+    // =========================================================================
+    const pendingQueue = [];
+    const immediateStatusUpdates = [];
+
+    for (const entry of logEntries) {
+      const rowVerdict = String(entry.row[4] || "").trim().toUpperCase();
+      if (rowVerdict !== "PENDING") continue;
+
+      const sheetRowNumber = entry.rowNum;
+      const commentId = String(entry.row[0] || "").trim();
+      const mediaId = String(entry.row[1] || "").trim();
+      const userName = String(entry.row[2] || "Follower").trim();
+      const userMessage = String(entry.row[3] || "").trim();
+
+      const reel = reelsMap[mediaId];
+      if (!reel) {
+        immediateStatusUpdates.push({ rowNum: sheetRowNumber, verdict: "INACTIVE_REEL", ts: new Date().toISOString() });
+        continue;
+      }
+
+      const deterministicVerdict = evaluateUserComment(
+        userMessage,
+        reel.correctLetter,
+        Array.from(reel.correctKeywords),
+        Array.from(reel.wrongKeywords)
+      );
+
+      pendingQueue.push({
+        rowNum: sheetRowNumber,
+        commentId: commentId,
+        mediaId: mediaId,
+        userName: userName,
+        userMessage: userMessage,
+        reel: reel,
+        deterministicVerdict: deterministicVerdict
+      });
+    }
+
+    if (immediateStatusUpdates.length > 0) {
+      flushLogStatusUpdates_(logSheet, immediateStatusUpdates);
+    }
+
+    let totalAnsweredThisCycle = 0;
+
+    for (let cStart = 0; cStart < pendingQueue.length; cStart += REPLY_CHUNK_SIZE) {
+      if (fbTrafficThrottled) {
+        Logger.log("UrlFetch traffic limit active. Stopping Phase 2 safely; remaining PENDING comments will be answered next cycle.");
+        break;
+      }
+      if (Date.now() - startTime > EXECUTION_TIME_GUARD_MS) {
+        Logger.log(`Reached ${(EXECUTION_TIME_GUARD_MS / 60000).toFixed(1)}-minute safe time guard. Remaining PENDING comments are saved and will be answered next cycle.`);
+        break;
+      }
+
+      const chunk = pendingQueue.slice(cStart, cStart + REPLY_CHUNK_SIZE);
+      const chunkUpdates = [];
+      const aiTargets = [];
+
+      if (!geminiQuotaExhausted) {
+        for (let k = 0; k < chunk.length; k++) {
+          if (chunk[k].userMessage) aiTargets.push({ idx: k, item: chunk[k] });
+        }
+      }
+
+      // 1. Single batched Gemini call for the whole chunk (up to 10 replies in ~2-3s)
+      const aiResultsByIdx = (aiTargets.length > 0)
+        ? generateHumanRepliesBatchWithGemini_(aiTargets)
+        : {};
+
+      // 2. Resolve final verdict & reply text for each item in the chunk
+      const readyToSend = [];
+      for (let k = 0; k < chunk.length; k++) {
+        const item = chunk[k];
+        const aiResult = aiResultsByIdx[k] || null;
+        let verdict = item.deterministicVerdict;
+        let chosenReplyText = "";
+        let replySource = "SHEET";
+
+        if (aiResult && aiResult.verdict) {
+          verdict = (item.deterministicVerdict !== "IGNORE") ? item.deterministicVerdict : aiResult.verdict;
+          chosenReplyText = String(aiResult.reply || "").trim();
+          replySource = "AI";
+
+          if (item.deterministicVerdict !== "IGNORE" && aiResult.verdict !== item.deterministicVerdict) {
+            const pool = (verdict === "CORRECT") ? item.reel.correctReplies : item.reel.wrongReplies;
+            chosenReplyText = pool[Math.floor(Math.random() * pool.length)] || "";
+            replySource = "SHEET";
+          } else if ((verdict === "CORRECT" || verdict === "WRONG") && !chosenReplyText) {
+            const pool = (verdict === "CORRECT") ? item.reel.correctReplies : item.reel.wrongReplies;
+            chosenReplyText = pool[Math.floor(Math.random() * pool.length)] || "";
+            replySource = "SHEET";
+          }
+        } else if (verdict === "CORRECT" || verdict === "WRONG") {
+          const pool = (verdict === "CORRECT") ? item.reel.correctReplies : item.reel.wrongReplies;
+          if (pool.length > 0) {
+            chosenReplyText = pool[Math.floor(Math.random() * pool.length)];
+          }
+          replySource = "SHEET";
+        }
+
+        if (verdict === "IGNORE" || !chosenReplyText) {
+          if (!aiResult && geminiQuotaExhausted && item.userMessage) {
+            Logger.log(`Keeping comment ${item.commentId} as PENDING until Gemini quota resets.`);
+            continue;
+          }
+          Logger.log(`Ignored non-quiz comment on ${item.mediaId}: "${item.userMessage}"`);
+          chunkUpdates.push({ rowNum: item.rowNum, verdict: "IGNORED", ts: new Date().toISOString() });
+          continue;
+        }
+
+        const userTag = (item.userName && item.userName !== "Follower") ? `@${item.userName} ` : "";
+        readyToSend.push({
+          item: item,
+          verdict: verdict,
+          replySource: replySource,
+          fullReplyText: `${userTag}${chosenReplyText}`
+        });
+      }
+
+      // 3. Single Meta Graph API Batch POST for all Replies + Likes in this chunk
+      if (readyToSend.length > 0) {
+        const sendResults = replyAndLikeBatch_(readyToSend);
+        const nowIso = new Date().toISOString();
+
+        for (let j = 0; j < readyToSend.length; j++) {
+          const entry = readyToSend[j];
+          const status = sendResults[j];
+
+          if (status === "OK") {
+            const finalVerdict = `${entry.verdict} (${entry.replySource})`;
+            chunkUpdates.push({ rowNum: entry.item.rowNum, verdict: finalVerdict, ts: nowIso });
+            totalAnsweredThisCycle++;
+            Logger.log(`Replied & Liked [${finalVerdict}] to "${entry.item.userMessage}" on ${entry.item.mediaId}`);
+          } else if (status === "PERMANENT_ERROR") {
+            chunkUpdates.push({ rowNum: entry.item.rowNum, verdict: "REPLY_ERROR", ts: nowIso });
+          } else {
+            Logger.log(`Keeping comment ${entry.item.commentId} as PENDING after transient batch error.`);
+          }
+        }
+      }
+
+      // 4. Flush all status updates for this chunk in batched Sheet write(s)
+      if (chunkUpdates.length > 0) {
+        flushLogStatusUpdates_(logSheet, chunkUpdates);
+      }
+
+      if (cStart + REPLY_CHUNK_SIZE < pendingQueue.length && !fbTrafficThrottled) {
+        Utilities.sleep(800);
+      }
+    }
+
+    Logger.log(`Cycle complete in ${((Date.now() - startTime) / 1000).toFixed(1)}s. Live Reels: ${reelIdsToScan.length}. Probed: ${totalProbedOk}. Changed: ${changedReelIds.length}. Newly queued: ${totalScrapedNew}. Answered & liked: ${totalAnsweredThisCycle}.`);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Fetches all comments for up to 50 Reels per batch + paginates up to 1,200 comments/Reel on viral Reels.
+ * Strictly filters out:
+ * 1. All sub-comments (c.parent exists)
+ * 2. All admin comments (c.from.id === PAGE_ID)
+ * 3. All comments already logged in Processed_Comments
+ * 4. All comments that already have a reply from QuizLab Défi on Facebook
+ */
+function getMediaSuffix_(fullId) {
+  const s = String(fullId || "").trim();
+  const idx = s.indexOf("_");
+  return idx !== -1 ? s.substring(idx + 1) : s;
+}
+
+/**
+ * Loads sharded Reel Delta fingerprints from ScriptProperties (supports 5,000+ Reels within 500 KB).
+ */
+function loadReelDeltaState_(props) {
+  const merged = {};
+  const count = Number(props.getProperty("REEL_DELTA_SHARD_COUNT") || "0");
+  if (!count || isNaN(count)) return merged;
+
+  const allProps = props.getProperties();
+  for (let i = 0; i < count; i++) {
+    const raw = allProps[`REEL_DELTA_${i}`];
+    if (!raw) continue;
+    try {
+      const obj = JSON.parse(raw);
+      for (const k of Object.keys(obj)) {
+        merged[k] = obj[k];
+      }
+    } catch (e) {
+      Logger.log(`loadReelDeltaState_ shard ${i} parse warning: ${e}`);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Saves Reel Delta fingerprints across <=6.5 KB shards (strictly below Google's 9 KB/key cap).
+ */
+function saveReelDeltaState_(props, stateMap) {
+  const prevCount = Number(props.getProperty("REEL_DELTA_SHARD_COUNT") || "0");
+  const shards = [];
+  let curObj = {};
+  let curLen = 2;
+
+  for (const k of Object.keys(stateMap)) {
+    const v = stateMap[k];
+    const entryLen = JSON.stringify(k).length + 1 + JSON.stringify(v).length + 1;
+    if (curLen > 2 && curLen + entryLen > DELTA_SHARD_MAX_CHARS) {
+      shards.push(JSON.stringify(curObj));
+      curObj = {};
+      curLen = 2;
+    }
+    curObj[k] = v;
+    curLen += entryLen;
+  }
+  if (curLen > 2) {
+    shards.push(JSON.stringify(curObj));
+  }
+
+  const batchSet = { REEL_DELTA_SHARD_COUNT: String(shards.length) };
+  for (let i = 0; i < shards.length; i++) {
+    batchSet[`REEL_DELTA_${i}`] = shards[i];
+  }
+  props.setProperties(batchSet);
+
+  for (let i = shards.length; i < prevCount; i++) {
+    props.deleteProperty(`REEL_DELTA_${i}`);
+  }
+}
+
+/**
+ * Optional utility: run once manually if you ever want to clear cached Reel fingerprints
+ * and force a fresh baseline check on all Reels.
+ */
+function resetReelDeltaCache() {
+  const props = PropertiesService.getScriptProperties();
+  const count = Number(props.getProperty("REEL_DELTA_SHARD_COUNT") || "0");
+  for (let i = 0; i < count; i++) {
+    props.deleteProperty(`REEL_DELTA_${i}`);
+  }
+  props.deleteProperty("REEL_DELTA_SHARD_COUNT");
+  props.deleteProperty("OLDER_REELS_SCAN_CURSOR");
+  Logger.log(`Cleared ${count} Reel Delta shard(s). Next cycle will re-seed all Reels cleanly.`);
+}
+
+/**
+ * Ultra-lightweight Delta Probe for up to 50 Reels in ONE call.
+ * Fast path: POST / with method=get & ids=... (~1-2s per 50 Reels, ~3 KB response).
+ * Fault-tolerant fallback: if 1 deleted Reel breaks the multi-ID call (HTTP 400),
+ * automatically retries ONLY that chunk with an isolated Batch POST so the other 49 succeed.
+ */
+function probeReelsDeltaBatch_(mediaIds) {
+  const results = {};
+  if (!mediaIds || mediaIds.length === 0) return results;
+
+  const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/`;
+  const multiFields = "comments.filter(toplevel).order(reverse_chronological).limit(1).summary(true){id}";
+
+  const res = safeUrlFetch_(url, {
+    method: "post",
+    payload: {
+      method: "get",
+      ids: mediaIds.join(","),
+      fields: multiFields,
+      access_token: PAGE_ACCESS_TOKEN.trim()
+    },
+    muteHttpExceptions: true
+  }, `DeltaProbe:${mediaIds.length}`);
+
+  if (res && res.getResponseCode() === 200) {
+    try {
+      const json = JSON.parse(res.getContentText());
+      for (const mediaId of mediaIds) {
+        const node = json[mediaId];
+        if (!node) continue;
+        const cObj = node.comments || {};
+        const totalCount = (cObj.summary && typeof cObj.summary.total_count === "number") ? cObj.summary.total_count : 0;
+        const latestCommentId = (Array.isArray(cObj.data) && cObj.data.length > 0 && cObj.data[0].id)
+          ? String(cObj.data[0].id).trim()
+          : "";
+        results[mediaId] = { totalCount: totalCount, latestCommentId: latestCommentId };
+      }
+      return results;
+    } catch (e) {
+      Logger.log(`DeltaProbe multi-ID JSON parse warning: ${e}`);
+    }
+  } else if (res) {
+    Logger.log(`DeltaProbe multi-ID HTTP ${res.getResponseCode()} (likely a deleted Reel in chunk). Falling back to isolated batch for ${mediaIds.length} Reels...`);
+  }
+
+  if (fbTrafficThrottled) return results;
+
+  // Isolated Batch POST fallback (each Reel gets its own sub-response)
+  const batchRequests = mediaIds.map(id => ({
+    method: "GET",
+    relative_url: `${id}/comments?filter=toplevel&order=reverse_chronological&limit=1&summary=true&fields=id`
+  }));
+
+  const fallbackRes = safeUrlFetch_(url, {
+    method: "post",
+    payload: {
+      access_token: PAGE_ACCESS_TOKEN.trim(),
+      include_headers: "false",
+      batch: JSON.stringify(batchRequests)
+    },
+    muteHttpExceptions: true
+  }, `DeltaProbeFallback:${mediaIds.length}`);
+
+  if (!fallbackRes || fallbackRes.getResponseCode() !== 200) return results;
+
+  try {
+    const batchResponses = JSON.parse(fallbackRes.getContentText());
+    for (let i = 0; i < mediaIds.length; i++) {
+      const item = batchResponses[i];
+      if (!item || item.code !== 200 || !item.body) continue;
+      try {
+        const bodyJson = JSON.parse(item.body);
+        const totalCount = (bodyJson.summary && typeof bodyJson.summary.total_count === "number") ? bodyJson.summary.total_count : 0;
+        const latestCommentId = (Array.isArray(bodyJson.data) && bodyJson.data.length > 0 && bodyJson.data[0].id)
+          ? String(bodyJson.data[0].id).trim()
+          : "";
+        results[mediaIds[i]] = { totalCount: totalCount, latestCommentId: latestCommentId };
+      } catch (e) {}
+    }
+  } catch (e) {
+    Logger.log(`DeltaProbe fallback parse error: ${e}`);
+  }
+
+  return results;
+}
+
+function safeUrlFetch_(url, options, label) {
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = UrlFetchApp.fetch(url, options);
+      const code = res.getResponseCode();
+      if (code === 429 || code === 500 || code === 502 || code === 503 || code === 504) {
+        const backoffMs = 2000 * Math.pow(2, attempt);
+        Logger.log(`[${label}] Transient HTTP ${code} (attempt ${attempt + 1}/${maxAttempts}). Backing off ${backoffMs}ms...`);
+        Utilities.sleep(backoffMs);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      const msg = String(err || "");
+      const isTrafficErr = /too much traffic|bandwidth|service invoked too many times|rate limit/i.test(msg);
+      const backoffMs = 2000 * Math.pow(2, attempt);
+      Logger.log(`[${label}] UrlFetch exception (attempt ${attempt + 1}/${maxAttempts}): ${msg}`);
+      if (attempt < maxAttempts - 1) {
+        Utilities.sleep(backoffMs);
+      } else if (isTrafficErr) {
+        fbTrafficThrottled = true;
+      }
+    }
+  }
+  return null;
+}
+
+function isMetaTransientError_(httpCode, bodyText) {
+  if (httpCode === 429 || httpCode >= 500) return true;
+  if (!bodyText) return false;
+  try {
+    const parsed = JSON.parse(bodyText);
+    const errCode = Number(parsed && parsed.error && parsed.error.code);
+    // Meta temporary / rate-limit codes often returned with HTTP 400/403
+    return [1, 2, 4, 17, 32, 341, 613].includes(errCode);
+  } catch (e) {
+    return false;
+  }
+}
+
+function fetchNewTopLevelCommentsBatch(mediaIds, processedIds, batchLogs, dualFilter) {
+  const result = {};
+  const rawByIdByMedia = {};
+  if (!mediaIds || mediaIds.length === 0) return result;
+
+  const fields = "id,message,created_time,from,parent{id},comments.limit(50){from,id}";
+  const filterModes = dualFilter ? ["toplevel", "stream"] : ["toplevel"];
+
+  for (const filterMode of filterModes) {
+    if (fbTrafficThrottled) break;
+
+    let pendingPages = mediaIds.map(id => ({ mediaId: id.trim(), after: null }));
+    let pageRound = 0;
+
+    while (pendingPages.length > 0 && pageRound < 12) {
+      if (fbTrafficThrottled) break;
+      pageRound++;
+
+      const batchRequests = pendingPages.map(item => {
+        let relUrl = `${item.mediaId}/comments?filter=${filterMode}&order=reverse_chronological&limit=100&fields=${fields}`;
+        if (item.after) relUrl += `&after=${encodeURIComponent(item.after)}`;
+        return { method: "GET", relative_url: relUrl };
+      });
+
+      const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/`;
+      const res = safeUrlFetch_(url, {
+        method: "post",
+        payload: {
+          access_token: PAGE_ACCESS_TOKEN.trim(),
+          include_headers: "false",
+          batch: JSON.stringify(batchRequests)
+        },
+        muteHttpExceptions: true
+      }, `BatchComments:${filterMode}:R${pageRound}`);
+
+      if (!res) break;
+
+      if (res.getResponseCode() !== 200) {
+        Logger.log(`Batch POST error [${filterMode}] (${res.getResponseCode()}): ${res.getContentText()}`);
+        break;
+      }
+
+      let batchResponses = [];
+      try {
+        batchResponses = JSON.parse(res.getContentText());
+      } catch (e) {
+        Logger.log(`Batch JSON parse error [${filterMode}]: ${e}`);
+        break;
+      }
+
+      const nextPending = [];
+      for (let i = 0; i < pendingPages.length; i++) {
+        const mediaId = pendingPages[i].mediaId;
+        const respItem = batchResponses[i];
+        if (!rawByIdByMedia[mediaId]) rawByIdByMedia[mediaId] = {};
+
+        if (!respItem) continue;
+        if (respItem.code !== 200 || !respItem.body) {
+          Logger.log(`[Batch sub-error ${filterMode}] Media ${mediaId} HTTP ${respItem.code}: ${String(respItem.body || "").substring(0, 200)}`);
+          continue;
+        }
+
+        try {
+          const bodyJson = JSON.parse(respItem.body);
+          const data = bodyJson.data || [];
+          let unseenTopLevelOnPage = 0;
+
+          for (const c of data) {
+            const cid = String(c.id || "").trim();
+            if (!cid) continue;
+
+            const prev = rawByIdByMedia[mediaId][cid];
+            if (!prev) {
+              rawByIdByMedia[mediaId][cid] = c;
+            } else {
+              if (!prev.comments && c.comments) prev.comments = c.comments;
+              if (!prev.from && c.from) prev.from = c.from;
+              if (!prev.parent && c.parent) prev.parent = c.parent;
+            }
+
+            if (!(c.parent && c.parent.id) && (!processedIds || !processedIds.has(cid))) {
+              unseenTopLevelOnPage++;
+            }
+          }
+
+          // order=reverse_chronological returns newest first; stop paginating older pages once 0 unseen top-level comments remain
+          const hasNext = bodyJson.paging && bodyJson.paging.next && bodyJson.paging.cursors && bodyJson.paging.cursors.after;
+          if (hasNext && unseenTopLevelOnPage > 0) {
+            nextPending.push({ mediaId: mediaId, after: bodyJson.paging.cursors.after });
+          }
+        } catch (e) {}
+      }
+      pendingPages = nextPending;
+      if (pendingPages.length > 0) {
+        Utilities.sleep(300);
+      }
+    }
+
+    if (dualFilter && filterMode === "toplevel" && !fbTrafficThrottled) {
+      Utilities.sleep(300);
+    }
+  }
+
+  let newUnrepliedCount = 0;
+
+  for (const id of mediaIds) {
+    const cleanId = id.trim();
+    const rawList = Object.values(rawByIdByMedia[cleanId] || {});
+
+    const pageRepliedParentIds = new Set();
+    for (const c of rawList) {
+      if (c.from && String(c.from.id) === PAGE_ID && c.parent && c.parent.id) {
+        pageRepliedParentIds.add(String(c.parent.id));
+      }
+    }
+
+    const filteredNew = [];
+    for (const c of rawList) {
+      const cid = String(c.id || "");
+      if (!cid) continue;
+
+      // RULE 1: Never reply to any sub-comment
+      if (c.parent && c.parent.id) continue;
+
+      // RULE 2: Never reply to QuizLab Défi's own comments
+      if (c.from && String(c.from.id) === PAGE_ID) {
+        if (processedIds && !processedIds.has(cid)) {
+          processedIds.add(cid);
+          if (batchLogs) {
+            batchLogs.push([cid, id, "QuizLab Défi", String(c.message || "").trim(), "SKIPPED_ADMIN", new Date().toISOString()]);
+          }
+        }
+        continue;
+      }
+
+      // RULE 3: Skip if already in Processed_Comments
+      if (processedIds && processedIds.has(cid)) continue;
+
+      // RULE 4: Skip if QuizLab Défi has already replied to this comment on Facebook
+      if (pageRepliedParentIds.has(cid) || hasQuizLabReplied(c, PAGE_ID)) {
+        if (processedIds) processedIds.add(cid);
+        if (batchLogs) {
+          const uName = (c.from && c.from.name) ? c.from.name : "Follower";
+          batchLogs.push([cid, id, uName, String(c.message || "").trim(), "ALREADY_REPLIED", new Date().toISOString()]);
+        }
+        continue;
+      }
+
+      filteredNew.push(c);
+    }
+
+    result[id] = filteredNew;
+    newUnrepliedCount += filteredNew.length;
+  }
+
+  Logger.log(`Scanned batch of ${mediaIds.length} Reels (dualFilter=${Boolean(dualFilter)}) -> ${newUnrepliedCount} new top-level unanswered comments.`);
+  return result;
+}
+
+function fetchReelComments(mediaId) {
+  if (isAutoSyncPlaceholder(mediaId)) return [];
+  const map = fetchNewTopLevelCommentsBatch([mediaId], new Set(), null, true);
+  return map[mediaId] || [];
+}
+
+function hasQuizLabReplied(comment, pageId) {
+  if (!comment.comments || !comment.comments.data || !Array.isArray(comment.comments.data)) {
+    return false;
+  }
+  return comment.comments.data.some(r => r.from && String(r.from.id) === String(pageId));
+}
+
+function generateHumanReplyWithGemini(reel, userComment, deterministicVerdict) {
+  if (!GEMINI_API_KEY) return null;
+
+  // Shuffle the 10 Sheet rows so Row 1 is never fixed at the top of the prompt
+  const shuffledCorrect = [...reel.correctReplies].sort(() => Math.random() - 0.5);
+  const shuffledWrong = [...reel.wrongReplies].sort(() => Math.random() - 0.5);
+
+  const sampleCorrect = shuffledCorrect.slice(0, 3).join(" | ");
+  const sampleWrong = shuffledWrong.slice(0, 3).join(" | ");
+  const sampleCorrectKws = Array.from(reel.correctKeywords).slice(0, 12).join(", ");
+  const sampleWrongKws = Array.from(reel.wrongKeywords).slice(0, 12).join(", ");
+
+  const verdictHint = (deterministicVerdict === "CORRECT" || deterministicVerdict === "WRONG")
+    ? `\nIMPORTANT : Le système a déjà vérifié que ce commentaire est "${deterministicVerdict}". Tu DOIS renvoyer verdict="${deterministicVerdict}".`
+    : "";
+
+  const systemPrompt = `Tu es l'animateur humain passionné de la page Facebook "QuizLab Défi" (quiz de culture générale en français).
+Voici toutes les données exactes du quiz publié dans ce Reel :
+- Sujet, Question et Options (A, B, C, D) : "${reel.title}"
+- Bonne option officielle : Lettre ${reel.correctLetter}
+- Mots-clés de la bonne réponse : "${sampleCorrectKws}"
+- Mots-clés des mauvaises options / pièges : "${sampleWrongKws}"
+- Contexte factuel (bonne réponse) : "${sampleCorrect}"
+- Contexte factuel (correction) : "${sampleWrong}"${verdictHint}
+
+RÈGLES D'ÉVALUATION STRICTES :
+1. "CORRECT" : L'abonné donne la bonne lettre (${reel.correctLetter}, même écrite "À" ou suivie de la réponse), ou écrit la bonne réponse, même avec des fautes d'orthographe.
+2. "WRONG" : L'abonné choisit une mauvaise lettre, cite une mauvaise option, OU dit qu'il ne sait pas / demande la réponse ou une explication (ex: "je sais pas", "explique-moi", "quelle est la réponse ?").
+3. "IGNORE" : Le commentaire est uniquement un tag d'ami, un emoji/compliment hors quiz, du spam ou une insulte. Renvoyer "" pour reply.
+
+RÈGLES DE RÉDACTION (STYLE 100% HUMAIN, CULTIVÉ ET SPONTANÉ) :
+- Rédige 1 à 2 phrases courtes (12 à 28 mots maximum), chaleureuses et naturelles.
+- INTERDICTION de recopier mot à mot les phrases du "Contexte factuel" ci-dessus : même si l'abonné répond juste par une lettre ("A", "B", "C", "D"), rédige ta propre phrase originale en variant l'angle historique/scientifique et l'accroche.
+- Si l'abonné dit "je ne sais pas" ou demande une explication, donne-lui directement la bonne réponse (${reel.correctLetter}) avec une explication claire et bienveillante (sans dire "Pas cette fois" ni "Petite erreur").
+- Ne mets JAMAIS le nom de l'abonné au début.
+- INTERDICTION ABSOLUE des formules robotiques ("Félicitations !", "En effet,", "Il convient de noter").`;
+
+  const payload = {
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ role: "user", parts: [{ text: `Commentaire de l'abonné : "${userComment}"` }] }],
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: "OBJECT",
+        properties: {
+          verdict: { type: "STRING", enum: ["CORRECT", "WRONG", "IGNORE"] },
+          reply: { type: "STRING" }
+        },
+        required: ["verdict", "reply"]
+      }
+    }
+  };
+
+  let allModelsRateLimited = true;
+
+  for (let mIdx = activeGeminiModelIndex; mIdx < GEMINI_MODELS.length; mIdx++) {
+    const modelName = GEMINI_MODELS[mIdx];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY.trim())}`;
+    try {
+      const res = UrlFetchApp.fetch(url, {
+        method: "post",
+        contentType: "application/json",
+        payload: JSON.stringify(payload),
+        muteHttpExceptions: true
+      });
+
+      const code = res.getResponseCode();
+      if (code === 200) {
+        allModelsRateLimited = false;
+        activeGeminiModelIndex = mIdx; // Stick to this working model for the rest of the cycle!
+        const json = JSON.parse(res.getContentText());
+        const parts = json.candidates?.[0]?.content?.parts || [];
+        const textPart = parts.find(p => p.text && !p.thought) || parts[0];
+        const rawText = textPart?.text;
+        if (rawText) {
+          Logger.log(`Reply generated via [${modelName}]`);
+          return JSON.parse(rawText);
+        }
+      } else if (code === 429 || code === 503) {
+        Logger.log(`Model [${modelName}] rate-limited (${code}). Advancing active model...`);
+        activeGeminiModelIndex = mIdx + 1;
+        continue;
+      } else if (code === 402) {
+        Logger.log(`Prepay credit block (402). Switching immediately to Sheet replies.`);
+        geminiQuotaExhausted = true;
+        return null;
+      } else {
+        allModelsRateLimited = false;
+        activeGeminiModelIndex = mIdx + 1;
+        Logger.log(`API status (${code}) on [${modelName}]`);
+        continue;
+      }
+    } catch (err) {
+      allModelsRateLimited = false;
+      Logger.log(`Error on [${modelName}]: ${err}`);
+    }
+  }
+  if (allModelsRateLimited) {
+    geminiQuotaExhausted = true;
+  }
+  return null;
+}
+
+/**
+ * Generates up to 10 unique French human replies in ONE Gemini API call.
+ * Falls back cleanly per item to Sheet templates if any entry is missing.
+ */
+function generateHumanRepliesBatchWithGemini_(aiTargets) {
+  const out = {};
+  if (!GEMINI_API_KEY || !aiTargets || aiTargets.length === 0) return out;
+
+  if (aiTargets.length === 1) {
+    const t = aiTargets[0];
+    const single = generateHumanReplyWithGemini(t.item.reel, t.item.userMessage, t.item.deterministicVerdict);
+    if (single) out[t.idx] = single;
+    return out;
+  }
+
+  const itemsForPrompt = aiTargets.map(t => {
+    const reel = t.item.reel;
+    const shuffledCorrect = [...reel.correctReplies].sort(() => Math.random() - 0.5);
+    const shuffledWrong = [...reel.wrongReplies].sort(() => Math.random() - 0.5);
+    return {
+      idx: t.idx,
+      quiz: reel.title,
+      correctLetter: reel.correctLetter,
+      lockedVerdict: (t.item.deterministicVerdict === "CORRECT" || t.item.deterministicVerdict === "WRONG") ? t.item.deterministicVerdict : "AUTO",
+      sampleCorrect: shuffledCorrect.slice(0, 2).join(" | "),
+      sampleWrong: shuffledWrong.slice(0, 2).join(" | "),
+      userComment: t.item.userMessage
+    };
+  });
+
+  const systemPrompt = `Tu es l'animateur humain passionné de la page Facebook "QuizLab Défi" (quiz de culture générale en français).
+Tu reçois un tableau JSON de commentaires d'abonnés à évaluer et auxquels répondre.
+
+RÈGLES STRICTES POUR CHAQUE ÉLÉMENT :
+1. Si lockedVerdict vaut "CORRECT" ou "WRONG", tu DOIS renvoyer exactement ce verdict.
+2. Si lockedVerdict vaut "AUTO" :
+   - "CORRECT" : bonne lettre ou bonne réponse (même avec fautes d'orthographe).
+   - "WRONG" : mauvaise lettre, mauvaise option, ou l'abonné dit "je sais pas" / demande la réponse.
+   - "IGNORE" : tag d'ami, emoji/compliment hors quiz, spam ou insulte (reply = "").
+3. Rédige 1 à 2 phrases courtes en français (12 à 28 mots max), chaleureuses, variées et 100% humaines.
+4. INTERDICTION de recopier mot à mot sampleCorrect/sampleWrong ou d'écrire deux réponses identiques dans le même lot.
+5. Si l'abonné dit "je ne sais pas" ou demande une explication, donne-lui la bonne réponse avec bienveillance (sans dire "Pas cette fois").
+6. Ne mets JAMAIS le nom de l'abonné au début. INTERDICTION des formules robotiques ("Félicitations !", "En effet,", "Il convient de noter").
+7. Renvoie un objet JSON {"results": [{"idx": <number>, "verdict": "CORRECT"|"WRONG"|"IGNORE", "reply": "<string>"}]} contenant un élément pour chaque idx fourni.`;
+
+  const payload = {
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ role: "user", parts: [{ text: JSON.stringify(itemsForPrompt) }] }],
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: "OBJECT",
+        properties: {
+          results: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                idx: { type: "INTEGER" },
+                verdict: { type: "STRING", enum: ["CORRECT", "WRONG", "IGNORE"] },
+                reply: { type: "STRING" }
+              },
+              required: ["idx", "verdict", "reply"]
+            }
+          }
+        },
+        required: ["results"]
+      }
+    }
+  };
+
+  let allModelsRateLimited = true;
+
+  for (let mIdx = activeGeminiModelIndex; mIdx < GEMINI_MODELS.length; mIdx++) {
+    const modelName = GEMINI_MODELS[mIdx];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY.trim())}`;
+    try {
+      const res = UrlFetchApp.fetch(url, {
+        method: "post",
+        contentType: "application/json",
+        payload: JSON.stringify(payload),
+        muteHttpExceptions: true
+      });
+
+      const code = res.getResponseCode();
+      if (code === 200) {
+        allModelsRateLimited = false;
+        activeGeminiModelIndex = mIdx;
+        const json = JSON.parse(res.getContentText());
+        const parts = json.candidates?.[0]?.content?.parts || [];
+        const textPart = parts.find(p => p.text && !p.thought) || parts[0];
+        const rawText = textPart?.text;
+        if (rawText) {
+          const parsed = JSON.parse(rawText);
+          const list = Array.isArray(parsed.results) ? parsed.results : [];
+          for (const entry of list) {
+            if (entry && typeof entry.idx === "number") {
+              out[entry.idx] = { verdict: entry.verdict, reply: entry.reply };
+            }
+          }
+          Logger.log(`Batch replies (${list.length}/${aiTargets.length}) generated via [${modelName}]`);
+          return out;
+        }
+      } else if (code === 429 || code === 503) {
+        Logger.log(`Batch model [${modelName}] rate-limited (${code}). Advancing active model...`);
+        activeGeminiModelIndex = mIdx + 1;
+        continue;
+      } else if (code === 402) {
+        Logger.log(`Prepay credit block (402). Switching immediately to Sheet replies.`);
+        geminiQuotaExhausted = true;
+        return out;
+      } else {
+        allModelsRateLimited = false;
+        activeGeminiModelIndex = mIdx + 1;
+        Logger.log(`Batch Gemini status (${code}) on [${modelName}]`);
+        continue;
+      }
+    } catch (err) {
+      allModelsRateLimited = false;
+      Logger.log(`Batch Gemini error on [${modelName}]: ${err}`);
+    }
+  }
+  if (allModelsRateLimited) {
+    geminiQuotaExhausted = true;
+  }
+  return out;
+}
+
+/**
+ * Sends up to 25 comment replies + 25 likes (50 sub-requests max) in ONE Meta Graph Batch POST.
+ * Returns an array of statuses aligned with `readyToSend`: "OK" | "RETRY_LATER" | "PERMANENT_ERROR".
+ */
+function replyAndLikeBatch_(readyToSend) {
+  const statuses = readyToSend.map(() => "RETRY_LATER");
+  if (!readyToSend || readyToSend.length === 0) return statuses;
+
+  if (readyToSend.length === 1) {
+    const cid = readyToSend[0].item.commentId;
+    const replyStatus = replyToCommentDetailed_(cid, readyToSend[0].fullReplyText);
+    if (replyStatus === "OK") {
+      likeComment(cid);
+    }
+    statuses[0] = replyStatus;
+    return statuses;
+  }
+
+  const batchRequests = [];
+  for (const entry of readyToSend) {
+    const cidEnc = encodeURIComponent(entry.item.commentId.trim());
+    batchRequests.push({
+      method: "POST",
+      relative_url: `${cidEnc}/comments`,
+      body: `message=${encodeURIComponent(entry.fullReplyText)}`
+    });
+    batchRequests.push({
+      method: "POST",
+      relative_url: `${cidEnc}/likes`
+    });
+  }
+
+  const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/`;
+  const res = safeUrlFetch_(url, {
+    method: "post",
+    payload: {
+      access_token: PAGE_ACCESS_TOKEN.trim(),
+      include_headers: "false",
+      batch: JSON.stringify(batchRequests)
+    },
+    muteHttpExceptions: true
+  }, `BatchReplyLike:${readyToSend.length}`);
+
+  if (!res) return statuses;
+
+  if (res.getResponseCode() !== 200) {
+    Logger.log(`BatchReplyLike outer HTTP ${res.getResponseCode()}: ${res.getContentText()}`);
+    return statuses;
+  }
+
+  let batchResponses = [];
+  try {
+    batchResponses = JSON.parse(res.getContentText());
+  } catch (e) {
+    Logger.log(`BatchReplyLike JSON parse error: ${e}`);
+    return statuses;
+  }
+
+  for (let i = 0; i < readyToSend.length; i++) {
+    const replyResp = batchResponses[i * 2];
+    const likeResp = batchResponses[i * 2 + 1];
+
+    if (!replyResp) {
+      statuses[i] = "RETRY_LATER";
+      continue;
+    }
+
+    if (replyResp.code === 200) {
+      statuses[i] = "OK";
+      if (!likeResp || likeResp.code !== 200) {
+        Logger.log(`Like batch notice on ${readyToSend[i].item.commentId}: ${likeResp ? `HTTP ${likeResp.code}` : "null"}`);
+      }
+    } else if (isMetaTransientError_(replyResp.code, replyResp.body)) {
+      statuses[i] = "RETRY_LATER";
+      Logger.log(`Transient reply error (HTTP ${replyResp.code}) on ${readyToSend[i].item.commentId}: ${String(replyResp.body || "").substring(0, 200)}`);
+    } else {
+      statuses[i] = "PERMANENT_ERROR";
+      Logger.log(`Reply error (HTTP ${replyResp.code}) on ${readyToSend[i].item.commentId}: ${String(replyResp.body || "").substring(0, 200)}`);
+    }
+  }
+
+  return statuses;
+}
+
+/**
+ * Groups contiguous Processed_Comments row updates into minimal setValues() calls.
+ */
+function flushLogStatusUpdates_(logSheet, updates) {
+  if (!updates || updates.length === 0) return;
+  const sorted = [...updates].sort((a, b) => a.rowNum - b.rowNum);
+
+  let runStart = sorted[0].rowNum;
+  let runRows = [[sorted[0].verdict, sorted[0].ts]];
+
+  for (let i = 1; i < sorted.length; i++) {
+    const prevRow = sorted[i - 1].rowNum;
+    const curRow = sorted[i].rowNum;
+    if (curRow === prevRow + 1) {
+      runRows.push([sorted[i].verdict, sorted[i].ts]);
+    } else {
+      logSheet.getRange(runStart, 5, runRows.length, 2).setValues(runRows);
+      runStart = curRow;
+      runRows = [[sorted[i].verdict, sorted[i].ts]];
+    }
+  }
+  logSheet.getRange(runStart, 5, runRows.length, 2).setValues(runRows);
+  SpreadsheetApp.flush();
+}
+
+function replyToCommentDetailed_(commentId, message) {
+  const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(commentId.trim())}/comments`;
+  const res = safeUrlFetch_(url, {
+    method: "post",
+    payload: { message: message, access_token: PAGE_ACCESS_TOKEN.trim() },
+    muteHttpExceptions: true
+  }, "replyToComment");
+  if (!res) return "RETRY_LATER";
+  const code = res.getResponseCode();
+  const body = res.getContentText();
+  if (code === 200) return "OK";
+  if (isMetaTransientError_(code, body)) {
+    Logger.log(`Transient reply error (${code}) on ${commentId}: ${body}`);
+    return "RETRY_LATER";
+  }
+  Logger.log(`Reply error (${code}) on ${commentId}: ${body}`);
+  return "PERMANENT_ERROR";
+}
+
+function replyToComment(commentId, message) {
+  return replyToCommentDetailed_(commentId, message) === "OK";
+}
+
+function likeComment(commentId) {
+  const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(commentId.trim())}/likes`;
+  const res = safeUrlFetch_(url, {
+    method: "post",
+    payload: { access_token: PAGE_ACCESS_TOKEN.trim() },
+    muteHttpExceptions: true
+  }, "likeComment");
+  if (!res) return false;
+  if (res.getResponseCode() !== 200) {
+    Logger.log(`Like notice (${res.getResponseCode()}) on ${commentId}: ${res.getContentText()}`);
+    return false;
+  }
+  return true;
+}
+
+function cleanDuplicateRows(mainSheet, logSheet) {
+  const f1Data = mainSheet.getDataRange().getValues();
+  if (f1Data.length > 1) {
+    const counts = {};
+    const cleanF1 = [f1Data[0]];
+    for (let i = 1; i < f1Data.length; i++) {
+      const id = String(f1Data[i][0] || "").trim();
+      if (!id) continue;
+      const titleKey = String(f1Data[i][1] || "").trim().substring(0, 80);
+      const groupKey = isAutoSyncPlaceholder(id) ? `${id}||${titleKey}` : id;
+      counts[groupKey] = (counts[groupKey] || 0) + 1;
+      if (counts[groupKey] <= 10) cleanF1.push(f1Data[i]);
+    }
+    if (cleanF1.length !== f1Data.length) {
+      mainSheet.getRange(1, 1, cleanF1.length, cleanF1[0].length).setValues(cleanF1);
+      mainSheet.getRange(cleanF1.length + 1, 1, f1Data.length - cleanF1.length, f1Data[0].length).clearContent();
+    }
+  }
+
+  const logData = logSheet.getDataRange().getValues();
+  if (logData.length > 1) {
+    const seen = new Set();
+    const cleanLog = [logData[0]];
+    for (let i = 1; i < logData.length; i++) {
+      const cid = String(logData[i][0] || "").trim();
+      if (!cid || seen.has(cid)) continue;
+      seen.add(cid);
+      cleanLog.push(logData[i]);
+    }
+    if (cleanLog.length !== logData.length) {
+      logSheet.getRange(1, 1, cleanLog.length, cleanLog[0].length).setValues(cleanLog);
+      logSheet.getRange(cleanLog.length + 1, 1, logData.length - cleanLog.length, logData[0].length).clearContent();
+    }
+  }
+}
+
+/**
+ * Links newly published Facebook Reels to pre-filled AUTO_SYNC_REEL_ID_* rows
+ * by matching the Hook or Question text, or appends 10 new rows if not pre-filled.
+ */
+function syncRecentReelsFromFacebook(sheet, limitCount) {
+  if (!sheet) {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    sheet = ss.getSheetByName(SHEET_MAIN);
+    if (!sheet) throw new Error(`Sheet "${SHEET_MAIN}" not found!`);
+  }
+
+  const values = sheet.getDataRange().getValues();
+  const existingIds = new Set();
+  const pendingGroups = {};
+
+  for (let i = 1; i < values.length; i++) {
+    const mid = String(values[i][0] || "").trim();
+    const title = String(values[i][1] || "").trim();
+    if (!mid) continue;
+
+    if (!isAutoSyncPlaceholder(mid)) {
+      existingIds.add(mid);
+    } else if (title) {
+      const prePipe = title.split("|")[0].trim();
+      const shortHook = prePipe.split(/\s+[—–-]\s+|[—–]/)[0].trim();
+      const qPartMatch = title.match(/Question\s*:\s*([^|]+)/i);
+      const questionText = qPartMatch ? qPartMatch[1].trim() : "";
+      const groupKey = `${mid}||${shortHook}`;
+
+      if (!pendingGroups[groupKey]) {
+        pendingGroups[groupKey] = {
+          placeholderId: mid,
+          rowIndices: [],
+          shortHookNorm: normalizeAlnum(shortHook),
+          prePipeNorm: normalizeAlnum(prePipe),
+          questionNorm: normalizeAlnum(questionText)
+        };
+      }
+      pendingGroups[groupKey].rowIndices.push(i + 1);
+    }
+  }
+
+  const livePosts = fetchAllPagePosts(limitCount || 30);
+  const newRows = [];
+  let linkedCount = 0;
+
+  for (const post of livePosts) {
+    const postId = String(post.id || "").trim();
+    const rawCaption = String(post.message || post.story || "").trim();
+    if (!postId || !rawCaption || existingIds.has(postId)) continue;
+
+    const fullCaptionNorm = normalizeAlnum(rawCaption);
+    const firstLine = rawCaption.split("\n")[0].trim().substring(0, 140);
+    const firstLineNorm = normalizeAlnum(firstLine);
+
+    // 1. Check if this newly published Reel matches any pre-filled AUTO_SYNC_REEL_ID_* group
+    let matchedGroup = null;
+    for (const key of Object.keys(pendingGroups)) {
+      const grp = pendingGroups[key];
+      if (!grp || grp.linked) continue;
+      if (
+        (grp.shortHookNorm.length >= 6 && (fullCaptionNorm.includes(grp.shortHookNorm) || firstLineNorm.includes(grp.shortHookNorm))) ||
+        (firstLineNorm.length >= 6 && grp.prePipeNorm.includes(firstLineNorm)) ||
+        (grp.questionNorm.length >= 12 && fullCaptionNorm.includes(grp.questionNorm))
+      ) {
+        matchedGroup = grp;
+        break;
+      }
+    }
+
+    if (matchedGroup) {
+      for (const rIdx of matchedGroup.rowIndices) {
+        sheet.getRange(rIdx, 1).setValue(postId);
+      }
+      matchedGroup.linked = true;
+      existingIds.add(postId);
+      linkedCount++;
+      Logger.log(`Auto-linked ${matchedGroup.placeholderId} (${matchedGroup.rowIndices.length} rows) -> ${postId} ("${firstLine}")`);
+      continue;
+    }
+
+    // 2. Otherwise append 10 new template rows for this post
+    const extractedKws = extractKeywordsFromCaption(rawCaption);
+    const detectedLetter = detectCorrectLetterForPost(postId, rawCaption);
+    const correctTemplates = buildCorrectTemplates(detectedLetter);
+    const wrongTemplates = buildWrongTemplates(detectedLetter);
+
+    const correctOptionKeywords = [
+      ...extractedKws,
+      detectedLetter.toLowerCase(),
+      LetterToNum(detectedLetter),
+      `reponse ${detectedLetter.toLowerCase()}`,
+      `la ${detectedLetter.toLowerCase()}`
+    ].join(", ");
+
+    const wrongLetters = ["A", "B", "C", "D"].filter(l => l !== detectedLetter);
+    const wrongOptionKeywords = wrongLetters.flatMap(l => [
+      l.toLowerCase(),
+      LetterToNum(l),
+      `reponse ${l.toLowerCase()}`,
+      `la ${l.toLowerCase()}`
+    ]).join(", ");
+
+    for (let k = 0; k < 10; k++) {
+      newRows.push([postId, firstLine, detectedLetter, correctTemplates[k], wrongTemplates[k], correctOptionKeywords, wrongOptionKeywords, "YES"]);
+    }
+    existingIds.add(postId);
+  }
+
+  if (newRows.length > 0) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, newRows.length, 8).setValues(newRows);
+    Logger.log(`Appended ${newRows.length / 10} new unlinked post(s) into ${SHEET_MAIN}.`);
+  }
+  Logger.log(`Sync summary: ${linkedCount} pre-filled AUTO_SYNC Reel(s) linked, ${newRows.length / 10} new post(s) appended.`);
+}
+
+function normalizeAlnum(str) {
+  return normalizeText(str).replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function fetchAllPagePosts(maxPosts) {
+  const fields = "id,message,story,created_time";
+  const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(PAGE_ID.trim())}/published_posts?limit=${Math.min(maxPosts || 30, 50)}&fields=${encodeURIComponent(fields)}&access_token=${encodeURIComponent(PAGE_ACCESS_TOKEN.trim())}`;
+  const res = safeUrlFetch_(url, { muteHttpExceptions: true }, "fetchAllPagePosts");
+  if (!res || res.getResponseCode() !== 200) return [];
+  try {
+    const json = JSON.parse(res.getContentText());
+    return json.data || [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function extractKeywordsFromCaption(caption) {
+  const stopTags = new Set([
+    "quizlabdefi", "quiz", "quizz", "histoire", "histoireeuropeenne", "culture", "culturegenerale",
+    "geographie", "science", "sciences", "defi", "reels", "reel", "france", "francais", "francaise",
+    "europe", "savoir", "connaissance", "question", "apprendre", "enigme", "logique", "cinema", "sport"
+  ]);
+  const hashtags = caption.match(/#([a-zA-Z0-9_\u00C0-\u017F]+)/g) || [];
+  const results = [];
+  for (const rawTag of hashtags) {
+    const clean = rawTag.substring(1);
+    const normSingle = normalizeText(clean);
+    if (stopTags.has(normSingle) || normSingle.length < 4) continue;
+    const spaced = clean.replace(/([a-z\u00E0-\u00FF])([A-Z\u00C0-\u00DF])/g, "$1 $2");
+    const normSpaced = normalizeText(spaced);
+    if (normSpaced && !stopTags.has(normSpaced) && !results.includes(normSpaced)) {
+      results.push(normSpaced);
+    }
+  }
+  return results;
+}
+
+function detectCorrectLetterForPost(postId, caption) {
+  const capMatch = caption.match(/bonne\s+r[eé]ponse\s*[:\-]?\s*([ABCD])\b/i);
+  if (capMatch) return capMatch[1].toUpperCase();
+  const comments = fetchReelComments(postId);
+  const voteCounts = { A: 0, B: 0, C: 0, D: 0 };
+  for (const c of comments) {
+    const letters = extractOptionLetters(normalizeText(c.message || ""));
+    if (letters.size === 1) {
+      const ltr = Array.from(letters)[0];
+      if (voteCounts[ltr] !== undefined) voteCounts[ltr]++;
+    }
+  }
+  let bestLetter = "B", maxVotes = 0;
+  for (const [ltr, count] of Object.entries(voteCounts)) {
+    if (count > maxVotes) { maxVotes = count; bestLetter = ltr; }
+  }
+  return bestLetter;
+}
+
+function LetterToNum(letter) {
+  return { A: "1", B: "2", C: "3", D: "4" }[letter.toUpperCase()] || "2";
+}
+
+function buildCorrectTemplates(letter) {
+  return [
+    `Exactement ! C'est bien la bonne réponse (${letter}). Bravo pour votre culture générale !`,
+    `Bonne réponse ! Vous avez trouvé la réponse exacte (${letter}) sans hésiter.`,
+    `Tout à fait ! C'est un sans-faute sur cette question, bien joué !`,
+    `Bien vu ! Excellente réponse (${letter}), votre culture générale est au top.`,
+    `C'est la bonne réponse ! Bravo d'avoir relevé le défi avec succès.`,
+    `Exact ! Vous avez parfaitement identifié la bonne option (${letter}).`,
+    `Bonne réponse ! Merci pour votre participation et bravo pour ce sans-faute.`,
+    `Vous avez trouvé ! Excellente maîtrise du sujet, félicitations !`,
+    `Très juste ! C'était bien la réponse ${letter}, bravo à vous !`,
+    `Bien joué ! Encore un défi relevé avec brio sur QuizLab Défi !`
+  ];
+}
+
+function buildWrongTemplates(letter) {
+  return [
+    `Pas cette fois ! La bonne réponse était la ${letter}. Merci d'avoir tenté le défi !`,
+    `La réponse attendue était la ${letter}. Une petite hésitation, mais vous ferez mieux au prochain quiz !`,
+    `Pas exactement ! Ici, il fallait choisir l'option ${letter}. Bien tenté !`,
+    `Ce n'est pas la bonne réponse. La bonne option était la ${letter}, à très vite pour le prochain Reel !`,
+    `Une petite erreur sur cette question : la réponse correcte est la ${letter}.`,
+    `Pas tout à fait ! La bonne réponse est l'option ${letter}. Continuez à tester vos connaissances !`,
+    `La bonne réponse était la ${letter}. Merci pour votre participation à ce défi !`,
+    `Bien tenté, mais la réponse exacte était la ${letter}. Relève le prochain défi sur la page !`,
+    `Pas cette fois. C'est l'option ${letter} qu'il fallait trouver aujourd'hui !`,
+    `Une confusion possible sur cette question, mais la bonne réponse est bien la ${letter} !`
+  ];
+}
+
+function evaluateUserComment(message, correctLetter, correctKeywords, wrongKeywords) {
+  const norm = normalizeText(message);
+  if (!norm) return "IGNORE";
+
+  const singleTokens = new Set(["a", "b", "c", "d", "1", "2", "3", "4", "un", "deux", "trois", "quatre"]);
+  const filteredCorrectKws = correctKeywords.filter(k => !singleTokens.has(k));
+  const filteredWrongKws = wrongKeywords.filter(k => !singleTokens.has(k) && !filteredCorrectKws.includes(k));
+
+  const matchedCorrectKw = hasKeywordOrFuzzy(norm, filteredCorrectKws);
+  const matchedWrongKw = hasKeywordOrFuzzy(norm, filteredWrongKws);
+
+  if (matchedCorrectKw && !matchedWrongKw) return "CORRECT";
+  if (matchedWrongKw && !matchedCorrectKw) return "WRONG";
+
+  const detectedLetters = extractOptionLetters(norm);
+  if (detectedLetters.size === 1) {
+    const chosen = Array.from(detectedLetters)[0];
+    return chosen === correctLetter.toUpperCase() ? "CORRECT" : "WRONG";
+  }
+
+  return "IGNORE";
+}
+
+function hasKeywordOrFuzzy(normComment, kwList) {
+  let cleaned = normComment
+    .replace(/\b(?:c'est\w*|c\s+est\w*|c'etait\w*|d'accord|d'apres)\b/g, " ")
+    .replace(/\b[cdjlmnst]'([a-z0-9])/g, "$1")
+    .replace(/\bqu'([a-z0-9])/g, "$1");
+
+  const commentWords = cleaned.match(/[a-z0-9+=]+/g) || [];
+  const cleanJoined = commentWords.join(" ");
+
+  for (const rawKw of kwList) {
+    const normKw = normalizeText(rawKw).replace(/\b[cdjlmnst]'([a-z0-9])/g, "$1");
+    const kwWords = normKw.match(/[a-z0-9+=]+/g) || [];
+    if (kwWords.length === 0) continue;
+
+    const kwPhrase = kwWords.join(" ");
+    const escaped = kwPhrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const exactRegex = new RegExp(`(?:^|[^a-z0-9])${escaped}(?=$|[^a-z0-9])`);
+    if (exactRegex.test(cleanJoined)) return true;
+
+    if (kwWords.length === 1) {
+      const target = kwWords[0];
+      if (target.length >= 5) {
+        const maxDist = target.length >= 8 ? 2 : 1;
+        for (const w of commentWords) {
+          if (w.length >= 4 && Math.abs(w.length - target.length) <= maxDist) {
+            if (levenshteinDistance(w, target) <= maxDist) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function extractOptionLetters(normComment) {
+  const numMap = {
+    "1": "A", "2": "B", "3": "C", "4": "D",
+    "un": "A", "une": "A", "deux": "B", "trois": "C", "quatre": "D"
+  };
+  const detected = new Set();
+
+  let s = normComment
+    .replace(/\b(?:qu|[cdjlmnst])'([a-z0-9]+)/g, "$1")
+    .replace(/\bc\s+(?:est\w*|etait\w*|etais\w*)\b/g, " ")
+    .replace(/\bd\s+(?:accord|apres|ailleurs|abord|habitude|ou|un|une)\b/g, " ")
+    .replace(/\b4\s*807\b/g, " ");
+
+  const justAlnum = s.replace(/[^a-z0-9]+/g, " ").trim();
+  if (["a", "b", "c", "d"].includes(justAlnum)) {
+    detected.add(justAlnum.toUpperCase());
+    return detected;
+  }
+  if (numMap[justAlnum]) {
+    detected.add(numMap[justAlnum]);
+    return detected;
+  }
+
+  const explicitPatterns = [
+    /\b(?:reponse|rep|option|choix|lettre|numero|num)\s*:?\s*([abcd1234]|un|deux|trois|quatre)\b/g,
+    /\b(?:la|le)\s+([abcd1234])\b/g,
+    /\b(?:c'est|c\s+est|je\s+dis|je\s+dirais|je\s+pense|je\s+choisis|pour\s+moi)\s+(?:la\s+|le\s+|l'option\s+|la\s+reponse\s+)?([abcd1234])\b/g,
+    /(?:^|\s)\(([abcd1234])\)(?=$|\s|[.,!?])/g,
+    /(?:^|\s)([abcd1234])\s*[\)\-\:\.](?=\s|$|[a-z])/g
+  ];
+
+  for (const pat of explicitPatterns) {
+    let m;
+    while ((m = pat.exec(normComment)) !== null) {
+      const val = m[1].toLowerCase();
+      detected.add(numMap[val] || val.toUpperCase());
+    }
+  }
+  if (detected.size > 0) return detected;
+
+  const tokens = s.match(/[a-z0-9]+/g) || [];
+  tokens.forEach((tok, idx) => {
+    if (["b", "c", "d"].includes(tok)) {
+      detected.add(tok.toUpperCase());
+    } else if (tok === "a" && (idx === 0 || idx === tokens.length - 1 || tokens.length <= 3)) {
+      detected.add("A");
+    }
+  });
+  if (detected.size > 0) return detected;
+
+  if (tokens.length <= 3) {
+    tokens.forEach(tok => {
+      if (["1", "2", "3", "4", "deux", "trois", "quatre"].includes(tok)) {
+        detected.add(numMap[tok]);
+      }
+    });
+  }
+
+  return detected;
+}
+
+function levenshteinDistance(a, b) {
+  if (a.length < b.length) return levenshteinDistance(b, a);
+  if (b.length === 0) return a.length;
+  let prevRow = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 0; i < a.length; i++) {
+    let currRow = [i + 1];
+    for (let j = 0; j < b.length; j++) {
+      const ins = prevRow[j + 1] + 1;
+      const del = currRow[j] + 1;
+      const sub = prevRow[j] + (a[i] !== b[j] ? 1 : 0);
+      currRow.push(Math.min(ins, del, sub));
+    }
+    prevRow = currRow;
+  }
+  return prevRow[b.length];
+}
+
+function formatUserMention(comment) {
+  if (comment.from && comment.from.name) return `@${comment.from.name} `;
+  return "";
+}
+
+function normalizeText(str) {
+  return String(str || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\u2018\u2019\u02bc`´']/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseKeywords(cellValue) {
+  if (!cellValue) return [];
+  return String(cellValue).split(",").map(k => normalizeText(k)).filter(Boolean);
+}
+
+// =========================================================================
+// TOTAL VIEWS BY MEDIA MODULE (v1.1 - Plug-in for QuizLab Défi Code.gs v5.3)
+// - Fetches lifetime total views per unique Media ID in "Feuille 1"
+// - Writes into the "Views" / "views" column right beside "Active" (Col I)
+// - 3-tier Graph API v27.0 Batch lookup (50 Media IDs per HTTP call):
+//     Tier 1: /{post_id}/insights?metric=post_media_view (2026 unified Views)
+//     Tier 2: /{video_id}/video_insights?metric=fb_reels_total_plays,blue_reels_play_count,total_video_views
+//     Tier 3: /{post_id}/insights?metric=post_video_views (3-sec fallback)
+// - Reuses PAGE_ACCESS_TOKEN, GRAPH_API_VERSION, SHEET_MAIN, isAutoSyncPlaceholder()
+// =========================================================================
+
+/**
+ * Standalone entry point: fetches lifetime total views by Media ID and writes
+ * them into Column I ("Views" / "views", beside "Active").
+ * Safe to run manually or from its own Time-Driven Trigger.
+ * @param {boolean} [dryRun=false] Set true to log results without editing Feuille 1.
+ */
+function syncTotalViewsByMedia(dryRun) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) {
+    Logger.log("syncTotalViewsByMedia: Another execution is already running. Skipping.");
+    return;
+  }
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(SHEET_MAIN);
+    if (!sheet) throw new Error(`Sheet "${SHEET_MAIN}" not found!`);
+    return syncTotalViewsByMediaCore_(sheet, Boolean(dryRun));
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Safe dry-run test: checks the first 3 live Media IDs without modifying Feuille 1.
+ * Run this once after saving to verify your Page Access Token has "read_insights".
+ */
+function testTotalViewsByMediaDryRun() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_MAIN);
+  if (!sheet) throw new Error(`Sheet "${SHEET_MAIN}" not found!`);
+  return syncTotalViewsByMediaCore_(sheet, true, 3);
+}
+
+/**
+ * Throttled hook for processQuizComments() (reuses its existing ScriptLock).
+ * Refreshes total views at most once every `intervalMinutes` (default: 60 min).
+ */
+function syncTotalViewsByMediaIfDue_(sheet, intervalMinutes) {
+  const props = PropertiesService.getScriptProperties();
+  const lastRun = Number(props.getProperty("LAST_MEDIA_VIEWS_SYNC_MS") || "0");
+  const now = Date.now();
+  const intervalMs = (intervalMinutes || 60) * 60 * 1000;
+
+  if (now - lastRun >= intervalMs) {
+    const stats = syncTotalViewsByMediaCore_(sheet, false);
+    if (stats && stats.fetched > 0) {
+      props.setProperty("LAST_MEDIA_VIEWS_SYNC_MS", String(now));
+    }
+  }
+}
+
+/**
+ * Core sync logic: deduplicates Media IDs, fetches views in batches of 50,
+ * and writes Column I in a single setValues() call.
+ */
+function syncTotalViewsByMediaCore_(sheet, dryRun, maxMediaForTest) {
+  // Set to true if you only want the view count on row 1 of each 10-row Media block
+  // (handy if you run =SUM(I2:I) directly). Default false fills all 10 rows per Media ID.
+  const ONLY_FIRST_ROW_PER_MEDIA = true;
+  const startTime = Date.now();
+
+  const values = sheet.getDataRange().getValues();
+  if (values.length === 0) return { totalLive: 0, fetched: 0, writtenRows: 0 };
+
+  // Locate existing "Views"/"views" header case-insensitively, or place it beside "Active"
+  const headers = values[0].map(h => String(h || "").trim());
+  let viewsColIdx = headers.findIndex(h => h.toLowerCase() === "views");
+  if (viewsColIdx === -1) {
+    const activeColIdx = headers.findIndex(h => h.toLowerCase() === "active");
+    viewsColIdx = (activeColIdx !== -1) ? activeColIdx + 1 : 8; // Column I (0-based index 8)
+  }
+  const viewsColNum = viewsColIdx + 1;
+  const headerLabel = headers[viewsColIdx] || "Views";
+
+  if (!dryRun && !headers[viewsColIdx]) {
+    sheet.getRange(1, viewsColNum).setValue(headerLabel);
+  }
+  if (values.length <= 1) return { totalLive: 0, fetched: 0, writtenRows: 0 };
+
+  // Deduplicate live Media IDs (skip AUTO_SYNC_REEL_ID_* placeholders)
+  const uniqueMediaIds = [];
+  const seen = new Set();
+  for (let i = 1; i < values.length; i++) {
+    const mediaId = String(values[i][0] || "").trim();
+    if (isAutoSyncPlaceholder(mediaId) || seen.has(mediaId)) continue;
+    seen.add(mediaId);
+    uniqueMediaIds.push(mediaId);
+    if (maxMediaForTest && uniqueMediaIds.length >= maxMediaForTest) break;
+  }
+
+  if (uniqueMediaIds.length === 0) {
+    Logger.log("syncTotalViewsByMedia: No live Media IDs found.");
+    return { totalLive: 0, fetched: 0, writtenRows: 0 };
+  }
+
+  // Tier 1: Unified Total Views on PagePost (post_media_view)
+  const viewsByMedia = fetchPostMetricBatch_(uniqueMediaIds, "post_media_view");
+  const tier1Count = Object.keys(viewsByMedia).length;
+
+  // Tier 2: Reels / Video Insights via underlying Video ID for any Media missing Tier 1
+  let tier2Count = 0;
+  let missingIds = uniqueMediaIds.filter(id => viewsByMedia[id] === undefined);
+  if (missingIds.length > 0 && (Date.now() - startTime < 230000)) {
+    const postToVideoMap = resolveVideoIdsForViewsBatch_(missingIds);
+    const videoIds = Array.from(new Set(Object.values(postToVideoMap)));
+    if (videoIds.length > 0) {
+      const videoMetricsPriority = [
+        "fb_reels_total_plays",
+        "blue_reels_play_count",
+        "total_video_views"
+      ];
+      const videoViewsMap = fetchVideoMetricsBatch_(videoIds, videoMetricsPriority);
+      for (const postId of missingIds) {
+        const vid = postToVideoMap[postId];
+        if (vid && videoViewsMap[vid] !== undefined) {
+          viewsByMedia[postId] = videoViewsMap[vid];
+          tier2Count++;
+        }
+      }
+    }
+  }
+
+  // Tier 3: Post-level 3-second video views fallback (post_video_views)
+  let tier3Count = 0;
+  missingIds = uniqueMediaIds.filter(id => viewsByMedia[id] === undefined);
+  if (missingIds.length > 0 && (Date.now() - startTime < 260000)) {
+    const fallbackMap = fetchPostMetricBatch_(missingIds, "post_video_views");
+    for (const postId of missingIds) {
+      if (fallbackMap[postId] !== undefined) {
+        viewsByMedia[postId] = fallbackMap[postId];
+        tier3Count++;
+      }
+    }
+  }
+
+  const totalFetched = Object.keys(viewsByMedia).length;
+
+  if (dryRun) {
+    Logger.log(
+      `[DRY RUN] Checked ${uniqueMediaIds.length} live Media ID(s) -> fetched ${totalFetched} ` +
+      `(post_media_view: ${tier1Count}, video_insights: ${tier2Count}, post_video_views: ${tier3Count}).`
+    );
+    for (const id of uniqueMediaIds.slice(0, 10)) {
+      Logger.log(`  [DRY RUN] ${id} => ${viewsByMedia[id] !== undefined ? viewsByMedia[id] : "NOT_RETURNED"}`);
+    }
+    return { totalLive: uniqueMediaIds.length, fetched: totalFetched, writtenRows: 0 };
+  }
+
+  // Build Column I values array (preserves prior value if an API call temporarily failed)
+  const existingCol = sheet.getRange(1, viewsColNum, values.length, 1).getValues();
+  const outputCol = [[headerLabel]];
+  const writtenIds = new Set();
+  let updatedRows = 0;
+
+  for (let i = 1; i < values.length; i++) {
+    const mediaId = String(values[i][0] || "").trim();
+    if (isAutoSyncPlaceholder(mediaId)) {
+      outputCol.push([""]);
+      continue;
+    }
+
+    if (ONLY_FIRST_ROW_PER_MEDIA && writtenIds.has(mediaId)) {
+      outputCol.push([""]);
+      continue;
+    }
+
+    if (viewsByMedia[mediaId] !== undefined) {
+      outputCol.push([viewsByMedia[mediaId]]);
+      writtenIds.add(mediaId);
+      updatedRows++;
+    } else {
+      outputCol.push([existingCol[i][0]]);
+      writtenIds.add(mediaId);
+    }
+  }
+
+  sheet.getRange(1, viewsColNum, outputCol.length, 1).setValues(outputCol);
+  if (outputCol.length > 1) {
+    sheet.getRange(2, viewsColNum, outputCol.length - 1, 1).setNumberFormat("#,##0");
+  }
+
+  Logger.log(
+    `syncTotalViewsByMedia complete: ${totalFetched}/${uniqueMediaIds.length} Media IDs updated ` +
+    `(post_media_view: ${tier1Count}, video_insights: ${tier2Count}, post_video_views: ${tier3Count}; ` +
+    `${updatedRows} cells written to Column ${viewsColNum} in ${Math.round((Date.now() - startTime) / 1000)}s).`
+  );
+  return { totalLive: uniqueMediaIds.length, fetched: totalFetched, writtenRows: updatedRows };
+}
+
+/**
+ * Fetches a single lifetime metric from /{post_id}/insights in batches of 50.
+ */
+function fetchPostMetricBatch_(mediaIds, metricName) {
+  const results = {};
+  const BATCH_SIZE = 50;
+  let loggedError = false;
+
+  for (let i = 0; i < mediaIds.length; i += BATCH_SIZE) {
+    const batchIds = mediaIds.slice(i, i + BATCH_SIZE);
+    const batchRequests = batchIds.map(id => ({
+      method: "GET",
+      relative_url: `${id}/insights?metric=${encodeURIComponent(metricName)}&period=lifetime`
+    }));
+
+    const batchResponses = runViewsGraphBatch_(batchRequests, metricName);
+    if (!batchResponses) break;
+
+    for (let j = 0; j < batchIds.length; j++) {
+      const item = batchResponses[j];
+      if (!item) continue;
+      if (item.code === 200 && item.body) {
+        try {
+          const val = extractInsightMetricValue_(JSON.parse(item.body), [metricName]);
+          if (val !== null) results[batchIds[j]] = val;
+        } catch (e) {}
+      } else if (!loggedError && item.body) {
+        Logger.log(`[${metricName}] Sample API notice on ${batchIds[j]} (HTTP ${item.code}): ${item.body}`);
+        loggedError = true;
+      }
+    }
+  }
+  return results;
+}
+
+/**
+ * Resolves underlying Reel/Video IDs from PagePost IDs via attachments{target{id}}.
+ */
+function resolveVideoIdsForViewsBatch_(postIds) {
+  const map = {};
+  const BATCH_SIZE = 50;
+
+  for (let i = 0; i < postIds.length; i += BATCH_SIZE) {
+    const batchIds = postIds.slice(i, i + BATCH_SIZE);
+    const batchRequests = batchIds.map(id => ({
+      method: "GET",
+      relative_url: `${id}?fields=attachments{target{id}}`
+    }));
+
+    const batchResponses = runViewsGraphBatch_(batchRequests, "resolveVideoIds");
+    if (!batchResponses) break;
+
+    for (let j = 0; j < batchIds.length; j++) {
+      const item = batchResponses[j];
+      if (item && item.code === 200 && item.body) {
+        try {
+          const parsed = JSON.parse(item.body);
+          const vid = parsed.attachments && parsed.attachments.data && parsed.attachments.data[0] &&
+                      parsed.attachments.data[0].target && parsed.attachments.data[0].target.id;
+          if (vid) map[batchIds[j]] = String(vid).trim();
+        } catch (e) {}
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Fetches prioritized lifetime metrics from /{video_id}/video_insights in batches of 50.
+ */
+function fetchVideoMetricsBatch_(videoIds, priorityMetrics) {
+  const results = {};
+  const BATCH_SIZE = 50;
+  const metricParam = priorityMetrics.join(",");
+  let loggedError = false;
+
+  for (let i = 0; i < videoIds.length; i += BATCH_SIZE) {
+    const batchIds = videoIds.slice(i, i + BATCH_SIZE);
+    const batchRequests = batchIds.map(vid => ({
+      method: "GET",
+      relative_url: `${vid}/video_insights?metric=${encodeURIComponent(metricParam)}&period=lifetime`
+    }));
+
+    const batchResponses = runViewsGraphBatch_(batchRequests, "video_insights");
+    if (!batchResponses) break;
+
+    for (let j = 0; j < batchIds.length; j++) {
+      const item = batchResponses[j];
+      if (!item) continue;
+      if (item.code === 200 && item.body) {
+        try {
+          const val = extractInsightMetricValue_(JSON.parse(item.body), priorityMetrics);
+          if (val !== null) results[batchIds[j]] = val;
+        } catch (e) {}
+      } else if (!loggedError && item.body) {
+        Logger.log(`[video_insights] Sample API notice on video ${batchIds[j]} (HTTP ${item.code}): ${item.body}`);
+        loggedError = true;
+      }
+    }
+  }
+  return results;
+}
+
+/**
+ * Executes a Meta Graph API batch POST request and returns the parsed response array.
+ */
+function runViewsGraphBatch_(batchRequests, label) {
+  const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/`;
+  const res = UrlFetchApp.fetch(url, {
+    method: "post",
+    payload: {
+      access_token: PAGE_ACCESS_TOKEN.trim(),
+      include_headers: "false",
+      batch: JSON.stringify(batchRequests)
+    },
+    muteHttpExceptions: true
+  });
+
+  if (res.getResponseCode() !== 200) {
+    Logger.log(`[${label}] Batch HTTP ${res.getResponseCode()}: ${res.getContentText()}`);
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(res.getContentText());
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (e) {
+    Logger.log(`[${label}] Batch JSON parse error: ${e}`);
+    return null;
+  }
+}
+
+/**
+ * Extracts the first available numeric lifetime value according to metric priority.
+ * Preserves measured 0 values; returns null when missing or invalid.
+ */
+function extractInsightMetricValue_(insightsJson, priorityMetrics) {
+  if (!insightsJson || !Array.isArray(insightsJson.data) || insightsJson.data.length === 0) {
+    return null;
+  }
+
+  const byName = {};
+  for (const metricObj of insightsJson.data) {
+    if (!metricObj || !metricObj.name || !Array.isArray(metricObj.values) || metricObj.values.length === 0) {
+      continue;
+    }
+    const latest = metricObj.values[metricObj.values.length - 1];
+    if (latest && typeof latest.value === "number" && !isNaN(latest.value)) {
+      byName[metricObj.name] = latest.value;
+    } else if (latest && latest.value && typeof latest.value === "object") {
+      const nums = Object.values(latest.value).map(v => Number(v)).filter(v => !isNaN(v));
+      if (nums.length > 0) {
+        byName[metricObj.name] = nums.reduce((sum, v) => sum + v, 0);
+      }
+    }
+  }
+
+  for (const name of priorityMetrics) {
+    if (byName[name] !== undefined) return byName[name];
+  }
+  const fallbackKeys = Object.keys(byName);
+  return fallbackKeys.length > 0 ? byName[fallbackKeys[0]] : null;
+}
